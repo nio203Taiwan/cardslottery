@@ -1,0 +1,11 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html, body { background: #1f3a2c; color: #f8f3e8; }
+body { font-family: 'Noto Sans TC', system-ui, sans-serif; }
+@keyframes pop { from { opacity: 0; transform: translateY(16px) scale(.98); } to { opacity: 1; transform: none; } }
+.pop { animation: pop .6s ease-out both; }
+@keyframes glow { 0%,100% { box-shadow: 0 0 40px 10px rgba(212,176,106,.35); } 50% { box-shadow: 0 0 90px 30px rgba(212,176,106,.6); } }
+.glow { animation: glow 2.4s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }

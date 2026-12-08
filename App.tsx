@@ -1,267 +1,354 @@
-import React, { useState, useRef, useCallback } from 'react';
-import { ProcessedImage, AppState, DrawResult } from './types';
-import { compressImage } from './utils/imageUtils';
-import { analyzeCards } from './services/geminiService';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { DEFAULT_SETTINGS, START_TEMP } from './types';
+import type { Card, Settings, Thermo, Usage } from './types';
+import * as db from './services/db';
+import { analyzeCard, HttpError } from './services/analyze';
 import Snowfall from './components/Snowfall';
-import ProgressBar from './components/ProgressBar';
 import ImageModal from './components/ImageModal';
+import Importer from './components/Importer';
+import Prepare from './components/Prepare';
+import Stage from './components/Stage';
+
+type Tab = 'import' | 'prepare' | 'stage';
+interface Track { name: string; blob: Blob }
+
+const EMPTY_THERMO: Thermo = { temp: START_TEMP, shared: 0, history: [] };
+const EMPTY_USAGE: Usage = { calls: 0, input: 0, output: 0, total: 0 };
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+const lsGet = (k: string) => { try { return localStorage.getItem(k) ?? ''; } catch { return ''; } };
+const lsSet = (k: string, v: string) => { try { localStorage.setItem(k, v); } catch { /* ignore */ } };
 
 const App: React.FC = () => {
-  const [appState, setAppState] = useState<AppState>(AppState.UPLOAD);
-  const [images, setImages] = useState<ProcessedImage[]>([]);
-  const [drawnIndices, setDrawnIndices] = useState<Set<number>>(new Set());
-  const [currentDraw, setCurrentDraw] = useState<DrawResult | null>(null);
-  const [modalImage, setModalImage] = useState<ProcessedImage | null>(null);
-  
-  // Upload Processing State
-  const [processedCount, setProcessedCount] = useState(0);
-  const [totalFiles, setTotalFiles] = useState(0);
-  const [isProcessing, setIsProcessing] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  const [tab, setTab] = useState<Tab>('import');
+  const [cards, setCards] = useState<Card[]>([]);
+  const cardsRef = useRef<Card[]>([]);
+  const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
+  const [thermo, setThermo] = useState<Thermo>(EMPTY_THERMO);
+  const [usage, setUsage] = useState<Usage>(EMPTY_USAGE);
+  const [currentIds, setCurrentIds] = useState<string[]>([]);
+  const [drawing, setDrawing] = useState(false);
+  const [celebrating, setCelebrating] = useState(false);
+  const [zoom, setZoom] = useState<string | null>(null);
+  const [accessCode, setAccessCodeState] = useState(lsGet('accessCode'));
+  const [running, setRunning] = useState(false);
+  const [progress, setProgress] = useState({ done: 0, total: 0 });
+  const stopRef = useRef(false);
+  const [tracks, setTracks] = useState<Track[]>([]);
+  const [playing, setPlaying] = useState(false);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const trackIdx = useRef(0);
 
-  // Gemini State
-  const [geminiAnalysis, setGeminiAnalysis] = useState<string>('');
-  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const commitCards = (next: Card[]) => { cardsRef.current = next; setCards(next); };
 
-  // Handlers
-  const handleFileUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    if (!event.target.files || event.target.files.length === 0) return;
-    
-    const fileList = Array.from(event.target.files);
-    setTotalFiles(fileList.length);
-    setProcessedCount(0);
-    setIsProcessing(true);
-    setImages([]); // Reset images on new upload
-
-    const newImages: ProcessedImage[] = [];
-
-    // Process sequentially to avoid freezing browser, or in small chunks
-    // For simplicity in React loop, we'll do one by one with a small delay to let UI update
-    for (const file of fileList) {
-      if (!file.type.startsWith('image/')) continue;
+  // ---------- 載入 ----------
+  useEffect(() => {
+    (async () => {
       try {
-        const processed = await compressImage(file);
-        newImages.push(processed);
+        const [cs, st, th, us, tr, cur] = await Promise.all([
+          db.getAllCards(), db.getKV<Settings>('settings'), db.getKV<Thermo>('thermo'),
+          db.getKV<Usage>('usage'), db.getKV<Track[]>('music'), db.getKV<string[]>('current'),
+        ]);
+        cs.sort((a, b) => a.name.localeCompare(b.name, 'zh-Hant', { numeric: true }));
+        commitCards(cs);
+        if (st) setSettings({ ...DEFAULT_SETTINGS, ...st });
+        if (th) setThermo(th);
+        if (us) setUsage(us);
+        if (tr) setTracks(tr);
+        if (cur) setCurrentIds(cur);
+        if (cs.length) setTab(cs.some(c => c.status === 'done') ? 'stage' : 'prepare');
       } catch (e) {
-        console.error(`Failed to process ${file.name}`, e);
+        console.error(e);
+        alert('瀏覽器資料庫無法使用（可能是無痕模式）。照片仍可匯入，但重新整理後會遺失。');
       }
-      setProcessedCount(prev => prev + 1);
-      // Allow UI to breathe
-      await new Promise(r => setTimeout(r, 10));
-    }
+      setLoaded(true);
+    })();
+  }, []);
 
-    setImages(newImages);
-    setIsProcessing(false);
-    setAppState(AppState.READY);
+  const saveThermo = (t: Thermo) => { setThermo(t); db.setKV('thermo', t); };
+  const saveCurrent = (ids: string[]) => { setCurrentIds(ids); db.setKV('current', ids); };
+  const setAccessCode = (v: string) => { setAccessCodeState(v); lsSet('accessCode', v); };
+
+  const updateCard = useCallback((id: string, patch: Partial<Card>) => {
+    const next = cardsRef.current.map(c => (c.id === id ? { ...c, ...patch } : c));
+    commitCards(next);
+    const c = next.find(x => x.id === id);
+    if (c) db.putCard(c);
+  }, []);
+
+  // ---------- 匯入 ----------
+  const addCards = async (cs: Card[]) => {
+    await db.putCards(cs);
+    const next = [...cardsRef.current, ...cs].sort((a, b) => a.name.localeCompare(b.name, 'zh-Hant', { numeric: true }));
+    commitCards(next);
+  };
+  const clearAll = async () => {
+    await db.clearCards();
+    commitCards([]);
+    saveThermo(EMPTY_THERMO);
+    saveCurrent([]);
   };
 
-  const handleDraw = useCallback(() => {
-    if (images.length < 2) {
-      alert("照片數量不足，無法抽獎！(Need at least 2 images)");
-      return;
+  // ---------- AI 判讀（一張只判讀一次） ----------
+  const addUsage = (u: { input: number; output: number; total: number }) => {
+    setUsage(prev => {
+      const n = { calls: prev.calls + 1, input: prev.input + u.input, output: prev.output + u.output, total: prev.total + u.total };
+      db.setKV('usage', n);
+      return n;
+    });
+  };
+
+  const analyzeOne = useCallback(async (id: string): Promise<'ok' | 'fail' | 'auth'> => {
+    const card = cardsRef.current.find(c => c.id === id);
+    if (!card) return 'fail';
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const r = await analyzeCard(card.dataUrl, accessCode);
+        addUsage(r.usage);
+        updateCard(id, { analysis: r.analysis, status: 'done', error: undefined });
+        return 'ok';
+      } catch (e) {
+        const status = e instanceof HttpError ? e.status : 0;
+        const msg = e instanceof Error ? e.message : String(e);
+        if (status === 401) { updateCard(id, { status: 'error', error: msg }); return 'auth'; }
+        if ((status === 429 || status >= 500 || status === 0) && attempt < 3) { await sleep(4000 * attempt); continue; }
+        updateCard(id, { status: 'error', error: msg });
+        return 'fail';
+      }
     }
+    return 'fail';
+  }, [accessCode, updateCard]);
 
-    // Filter out already drawn indices
-    const availableIndices = images.map((_, index) => index).filter(i => !drawnIndices.has(i));
+  const runBatch = async () => {
+    const queue = cardsRef.current.filter(c => c.status !== 'done' && !c.excluded).map(c => c.id);
+    if (!queue.length) return;
+    stopRef.current = false;
+    setRunning(true);
+    setProgress({ done: 0, total: queue.length });
+    let i = 0, done = 0, authFail = false;
+    const worker = async () => {
+      while (!stopRef.current && i < queue.length) {
+        const id = queue[i++];
+        const r = await analyzeOne(id);
+        done++;
+        setProgress({ done, total: queue.length });
+        if (r === 'auth') { authFail = true; stopRef.current = true; }
+      }
+    };
+    await Promise.all([worker(), worker(), worker()]);
+    setRunning(false);
+    if (authFail) alert('通關密語不正確，請確認後再按一次判讀。');
+  };
 
-    if (availableIndices.length < 2) {
-      alert("所有感恩卡都已經抽出囉！聖誕快樂！");
-      return;
-    }
+  const approveAll = () => {
+    const next = cardsRef.current.map(c => (c.status === 'done' && !c.excluded ? { ...c, approved: true } : c));
+    commitCards(next);
+    db.putCards(next);
+  };
 
-    setAppState(AppState.DRAWING);
-    setGeminiAnalysis('');
-    setIsAnalyzing(false);
+  const exportJson = () => {
+    const data = {
+      app: 'warm-heart-cards-2026', exportedAt: new Date().toISOString(),
+      cards: cardsRef.current.map(({ id, name, status, analysis, approved, excluded }) => ({ id, name, status, analysis, approved, excluded })),
+    };
+    const blob = new Blob([JSON.stringify(data, null, 1)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `感恩卡判讀結果_${new Date().toLocaleDateString('sv')}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  };
 
-    // Simple randomization animation logic could go here, but for now we just pick
-    const idx1Random = Math.floor(Math.random() * availableIndices.length);
-    const index1 = availableIndices[idx1Random];
-    
-    // Remove first pick from temp pool for second pick
-    availableIndices.splice(idx1Random, 1);
-    
-    const idx2Random = Math.floor(Math.random() * availableIndices.length);
-    const index2 = availableIndices[idx2Random];
-
-    const card1 = images[index1];
-    const card2 = images[index2];
-
-    // Wait a brief moment for visual "Draw" transition
-    setTimeout(() => {
-      setCurrentDraw({ card1, card2 });
-      setDrawnIndices(prev => {
-        const next = new Set(prev);
-        next.add(index1);
-        next.add(index2);
-        return next;
+  const importJson = async (f: File) => {
+    try {
+      const data = JSON.parse(await f.text());
+      const rows: Partial<Card>[] = data.cards ?? [];
+      const byId = new Map(rows.map(r => [r.id, r]));
+      const byName = new Map(rows.map(r => [r.name, r]));
+      let hit = 0;
+      const next = cardsRef.current.map(c => {
+        const r = byId.get(c.id) ?? byName.get(c.name);
+        if (!r) return c;
+        hit++;
+        return { ...c, analysis: r.analysis ?? c.analysis, status: r.status ?? c.status, approved: !!r.approved, excluded: !!r.excluded };
       });
-      setAppState(AppState.REVEALED);
-      
-      // Trigger Gemini Analysis automatically
-      triggerAnalysis(card1, card2);
-    }, 800);
-  }, [images, drawnIndices]);
-
-  const triggerAnalysis = async (card1: ProcessedImage, card2: ProcessedImage) => {
-    setIsAnalyzing(true);
-    setGeminiAnalysis('Gemini 正在仔細閱讀這些真心話...');
-    const result = await analyzeCards(card1, card2);
-    setGeminiAnalysis(result);
-    setIsAnalyzing(false);
+      commitCards(next);
+      await db.putCards(next);
+      alert(`已套用 ${hit} 張卡片的判讀結果（共 ${rows.length} 筆）。`);
+    } catch {
+      alert('檔案格式不正確。');
+    }
   };
 
-  const resetDraw = () => {
-    // Optional: Only reset the current view, not the history
-    setAppState(AppState.READY);
-    setCurrentDraw(null);
-    setGeminiAnalysis('');
+  // ---------- 配樂 ----------
+  const fadeTo = (target: number, ms = 1200, then?: () => void) => {
+    const a = audioRef.current;
+    if (!a) return;
+    const start = a.volume, t0 = performance.now();
+    const step = () => {
+      const k = Math.min(1, (performance.now() - t0) / ms);
+      a.volume = start + (target - start) * k;
+      if (k < 1) requestAnimationFrame(step); else then?.();
+    };
+    step();
   };
+  const playNext = () => {
+    if (!tracks.length) return;
+    if (!audioRef.current) audioRef.current = new Audio();
+    const a = audioRef.current;
+    if (a.src) URL.revokeObjectURL(a.src);
+    a.src = URL.createObjectURL(tracks[trackIdx.current % tracks.length].blob);
+    trackIdx.current++;
+    a.volume = 0;
+    a.loop = true;
+    a.play().then(() => { setPlaying(true); fadeTo(0.5); }).catch(() => setPlaying(false));
+  };
+  const stopMusic = () => fadeTo(0, 1500, () => { audioRef.current?.pause(); setPlaying(false); });
+  const toggleMusic = () => {
+    const a = audioRef.current;
+    if (playing) stopMusic();
+    else if (a?.src) { a.play().then(() => { setPlaying(true); fadeTo(0.5); }).catch(() => {}); }
+    else playNext();
+  };
+  const addMusic = async (files: File[]) => {
+    const next = [...tracks, ...files.map(f => ({ name: f.name, blob: f as Blob }))];
+    setTracks(next);
+    await db.setKV('music', next);
+  };
+  const clearMusic = async () => { audioRef.current?.pause(); setPlaying(false); setTracks([]); await db.setKV('music', []); };
+
+  // ---------- 抽卡與溫度計 ----------
+  const step = (100 - START_TEMP) * 0.85 / Math.max(1, settings.plannedCards);
+
+  const draw = useCallback(() => {
+    if (drawing) return;
+    const pool = cardsRef.current.filter(c => !c.excluded && !c.drawn);
+    if (!pool.length) return;
+    const k = Math.min(settings.perDraw, pool.length);
+    const picked: Card[] = [];
+    const tmp = [...pool];
+    for (let i = 0; i < k; i++) picked.push(tmp.splice(Math.floor(Math.random() * tmp.length), 1)[0]);
+
+    setDrawing(true);
+    if (settings.autoMusic) playNext();
+    setTimeout(() => {
+      const ids = picked.map(c => c.id);
+      const next = cardsRef.current.map(c => (ids.includes(c.id) ? { ...c, drawn: true } : c));
+      commitCards(next);
+      db.putCards(next.filter(c => ids.includes(c.id)));
+      saveCurrent(ids);
+      setThermo(prev => {
+        const shared = prev.shared + k;
+        const temp = shared >= settings.plannedCards || pool.length === k ? 100 : Math.min(96, prev.temp + step * k);
+        const t: Thermo = { temp, shared, history: [...prev.history, { temp: prev.temp, shared: prev.shared, drawIds: ids }].slice(-50) };
+        db.setKV('thermo', t);
+        if (temp >= 100 && prev.temp < 100) setTimeout(() => { setCelebrating(true); stopMusic(); }, 1600);
+        return t;
+      });
+      setDrawing(false);
+    }, 900);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [drawing, settings, step, tracks]);
+
+  const applause = useCallback(() => {
+    setThermo(prev => {
+      if (!prev.shared || prev.temp >= 100) return prev;
+      const t: Thermo = { ...prev, temp: Math.min(96, prev.temp + 1.5), history: [...prev.history, { temp: prev.temp, shared: prev.shared }].slice(-50) };
+      db.setKV('thermo', t);
+      return t;
+    });
+  }, []);
+
+  const undo = useCallback(() => {
+    setThermo(prev => {
+      const last = prev.history[prev.history.length - 1];
+      if (!last) return prev;
+      if (last.drawIds?.length) {
+        const ids = last.drawIds;
+        const next = cardsRef.current.map(c => (ids.includes(c.id) ? { ...c, drawn: false } : c));
+        commitCards(next);
+        db.putCards(next.filter(c => ids.includes(c.id)));
+        saveCurrent([]);
+      }
+      const t: Thermo = { temp: last.temp, shared: last.shared, history: prev.history.slice(0, -1) };
+      db.setKV('thermo', t);
+      return t;
+    });
+  }, []);
+
+  const resetStage = () => {
+    const next = cardsRef.current.map(c => ({ ...c, drawn: false }));
+    commitCards(next);
+    db.putCards(next);
+    saveThermo(EMPTY_THERMO);
+    saveCurrent([]);
+    setCelebrating(false);
+  };
+
+  const changeSettings = (s: Partial<Settings>) => {
+    setSettings(prev => { const n = { ...prev, ...s }; db.setKV('settings', n); return n; });
+  };
+
+  // ---------- 快捷鍵（只在抽卡舞台） ----------
+  useEffect(() => {
+    if (tab !== 'stage') return;
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement;
+      if (t.closest('input, textarea, select')) return;
+      if (zoom) return;
+      if (celebrating) { setCelebrating(false); return; }
+      const k = e.key.toLowerCase();
+      if (k === ' ' || k === 'enter') { e.preventDefault(); draw(); }
+      else if (k === 'h') applause();
+      else if (k === 'u') undo();
+      else if (k === 'm') toggleMusic();
+      else if (k === 'f') { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen().catch(() => {}); }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
+  if (!loaded) return <div className="min-h-screen flex items-center justify-center text-xl">載入中…</div>;
+
+  const current = currentIds.map(id => cards.find(c => c.id === id)).filter(Boolean) as Card[];
+  const remaining = cards.filter(c => !c.excluded && !c.drawn).length;
+  const tabs: [Tab, string][] = [['import', '1 匯入'], ['prepare', '2 預先判讀'], ['stage', '3 抽卡舞台']];
 
   return (
-    <div className="min-h-screen font-body relative overflow-x-hidden flex flex-col items-center">
+    <div className="min-h-screen relative">
       <Snowfall />
-
-      {/* Header */}
-      <header className="z-10 w-full py-6 bg-xmas-red/90 shadow-lg border-b-4 border-xmas-gold sticky top-0 backdrop-blur-sm">
-        <h1 className="text-3xl md:text-5xl font-christmas text-center text-xmas-cream drop-shadow-md">
-          🎄 聖誕感恩卡真心告白 🎄
-        </h1>
-        <p className="text-center text-xmas-cream/80 mt-2 text-sm md:text-base">
-           傳遞溫暖，分享愛 (剩餘照片: {images.length - drawnIndices.size}/{images.length})
-        </p>
-      </header>
-
-      {/* Main Content */}
-      <main className="z-10 flex-1 w-full max-w-6xl p-4 flex flex-col items-center justify-center min-h-[60vh]">
-        
-        {/* Upload View */}
-        {appState === AppState.UPLOAD && (
-          <div className="bg-white/10 backdrop-blur-md p-8 rounded-2xl border-2 border-dashed border-xmas-gold w-full max-w-2xl text-center shadow-xl animate-bounce-slow">
-            <h2 className="text-2xl font-bold text-xmas-gold mb-6 font-christmas">上傳感恩卡</h2>
-            
-            {!isProcessing ? (
-              <label className="cursor-pointer group block">
-                 <div className="bg-xmas-cream text-xmas-green font-bold py-4 px-8 rounded-full shadow-lg transform group-hover:scale-105 transition-all border-2 border-transparent group-hover:border-xmas-red">
-                    <span className="text-xl">📸 點擊選擇照片 (約350張)</span>
-                 </div>
-                 <input 
-                  type="file" 
-                  multiple 
-                  accept="image/*" 
-                  onChange={handleFileUpload} 
-                  className="hidden" 
-                />
-                <p className="mt-4 text-xmas-cream text-sm">系統會自動壓縮照片以優化效能 (約1.2Mb/張)</p>
-              </label>
-            ) : (
-              <ProgressBar current={processedCount} total={totalFiles} />
-            )}
-          </div>
+      <nav className="relative z-10 h-16 flex items-center justify-between px-4 lg:px-8 bg-pine-2/80 border-b border-gold/40">
+        <div className="font-serif text-lg lg:text-xl text-gold whitespace-nowrap">暖心抽卡・馬公國小</div>
+        <div className="flex gap-1 lg:gap-2">
+          {tabs.map(([k, l]) => (
+            <button key={k} onClick={() => setTab(k)}
+              className={`rounded-full px-3 lg:px-5 py-2 text-sm lg:text-base ${tab === k ? 'bg-gold text-pine font-bold' : 'text-cream/80 hover:bg-cream/10'}`}>{l}</button>
+          ))}
+        </div>
+      </nav>
+      <main className={`relative z-10 ${tab === 'stage' ? '' : 'p-4 lg:p-8'}`}>
+        {tab === 'import' && (
+          <Importer cards={cards} onAdd={addCards} onClear={clearAll} tracks={tracks.map(t => t.name)}
+            onAddMusic={addMusic} onClearMusic={clearMusic} onNext={() => setTab('prepare')} />
         )}
-
-        {/* Ready View */}
-        {appState === AppState.READY && (
-          <div className="text-center">
-             <button
-              onClick={handleDraw}
-              className="group relative bg-xmas-red text-xmas-cream font-christmas text-4xl md:text-6xl py-6 px-12 rounded-full shadow-2xl hover:bg-xmas-darkRed transition-all transform hover:scale-110 active:scale-95 border-4 border-xmas-gold"
-            >
-              <span className="relative z-10 drop-shadow-md">🎁 抽出感恩卡</span>
-              <div className="absolute inset-0 rounded-full bg-white opacity-0 group-hover:opacity-20 animate-pulse"></div>
-            </button>
-            <p className="mt-8 text-xl text-xmas-gold font-bold animate-pulse">
-              準備好迎接驚喜了嗎？
-            </p>
-          </div>
+        {tab === 'prepare' && (
+          <Prepare cards={cards} usage={usage} running={running} progress={progress}
+            accessCode={accessCode} setAccessCode={setAccessCode}
+            onRun={runBatch} onStop={() => { stopRef.current = true; }}
+            onAnalyzeOne={id => { analyzeOne(id).then(r => { if (r === 'auth') alert('通關密語不正確。'); }); }}
+            onUpdate={updateCard} onApproveAll={approveAll}
+            onExport={exportJson} onImportJson={importJson} onZoom={setZoom} onNext={() => setTab('stage')} />
         )}
-
-        {/* Drawing (Animation) View */}
-        {appState === AppState.DRAWING && (
-          <div className="flex flex-col items-center justify-center">
-            <div className="w-24 h-24 border-8 border-xmas-gold border-t-transparent rounded-full animate-spin"></div>
-            <p className="mt-6 text-2xl font-christmas text-xmas-cream">正在從聖誕襪裡挑選禮物...</p>
-          </div>
-        )}
-
-        {/* Revealed View */}
-        {appState === AppState.REVEALED && currentDraw && (
-          <div className="w-full flex flex-col items-center animate-fade-in-up">
-            
-            {/* Cards Container */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-8 w-full mb-8">
-              {[currentDraw.card1, currentDraw.card2].map((card, idx) => (
-                <div 
-                  key={card.id} 
-                  className="relative group cursor-pointer perspective-1000"
-                  onClick={() => setModalImage(card)}
-                >
-                  <div className="bg-white p-3 rounded-lg shadow-xl transform group-hover:rotate-1 transition-all duration-300 border border-gray-200">
-                     <div className="aspect-[4/3] overflow-hidden rounded bg-gray-100 relative">
-                        <img 
-                          src={card.dataUrl} 
-                          alt="Gratitude Card" 
-                          className="w-full h-full object-cover transition-transform duration-700 group-hover:scale-110"
-                        />
-                        <div className="absolute inset-0 bg-black/0 group-hover:bg-black/10 transition-colors flex items-center justify-center">
-                           <span className="opacity-0 group-hover:opacity-100 bg-black/50 text-white px-3 py-1 rounded-full text-sm backdrop-blur-sm">🔍 放大檢視</span>
-                        </div>
-                     </div>
-                     <div className="mt-2 text-center text-gray-600 font-christmas text-lg">
-                        卡片 #{idx + 1}
-                     </div>
-                  </div>
-                  {/* Decorative Tape */}
-                  <div className="absolute -top-3 left-1/2 -translate-x-1/2 w-32 h-8 bg-xmas-red/80 rotate-2 shadow-sm z-10"></div>
-                </div>
-              ))}
-            </div>
-
-            {/* Gemini Analysis Section */}
-            <div className="w-full max-w-4xl bg-xmas-cream/95 text-gray-800 p-6 rounded-xl shadow-2xl border-4 border-xmas-gold relative mb-8">
-               <div className="absolute -top-5 left-8 bg-xmas-green text-xmas-cream px-4 py-1 rounded font-bold shadow-md border border-xmas-gold flex items-center gap-2">
-                  <span>🤖 Gemini AI 判讀</span>
-                  {isAnalyzing && <div className="w-3 h-3 bg-white rounded-full animate-ping"></div>}
-               </div>
-               
-               <div className="mt-2 min-h-[80px] font-body text-lg leading-relaxed whitespace-pre-line">
-                 {isAnalyzing ? (
-                   <span className="text-gray-500 italic animate-pulse">正在聆聽卡片裡的聲音...</span>
-                 ) : (
-                   geminiAnalysis
-                 )}
-               </div>
-            </div>
-
-            {/* Action Buttons */}
-            <button
-              onClick={handleDraw}
-              className="bg-xmas-green text-xmas-cream font-bold py-4 px-10 rounded-full shadow-lg hover:bg-xmas-red transition-colors border-2 border-xmas-gold text-xl flex items-center gap-2"
-            >
-              <span>🔄 再抽一次</span>
-            </button>
-
-          </div>
+        {tab === 'stage' && (
+          <Stage current={current} settings={settings} thermo={thermo} remaining={remaining}
+            drawing={drawing} celebrating={celebrating}
+            music={{ has: tracks.length > 0, playing, toggle: toggleMusic }}
+            onDraw={draw} onApplause={applause} onUndo={undo} onReset={resetStage}
+            onSettings={changeSettings} onZoom={setZoom}
+            onAnalyzeOne={id => { analyzeOne(id); }} onDismiss={() => setCelebrating(false)} />
         )}
       </main>
-      
-      {/* Footer */}
-      <footer className="w-full py-4 text-center text-xmas-cream/50 text-xs z-10">
-        <p>Built for Christmas • Gemini AI Powered</p>
-      </footer>
-
-      {/* Modal */}
-      <ImageModal image={modalImage} onClose={() => setModalImage(null)} />
-      
-      {/* Styles for simple animations */}
-      <style>{`
-        .perspective-1000 { perspective: 1000px; }
-        @keyframes fadeInUp {
-          from { opacity: 0; transform: translateY(20px); }
-          to { opacity: 1; transform: translateY(0); }
-        }
-        .animate-fade-in-up {
-          animation: fadeInUp 0.8s ease-out forwards;
-        }
-      `}</style>
+      <ImageModal src={zoom} onClose={() => setZoom(null)} />
     </div>
   );
 };
